@@ -1,30 +1,78 @@
-name: Build Open Tube
+name: Build OpenTube
 
+# Manual only: nothing builds or releases by accident.
+# Actions > Build OpenTube > Run workflow > type the version > (optional) tick Publish.
 on:
-  push:
-    branches: ['**']
-    tags: ['v*']
-  pull_request:
-    branches: ['**']
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Version x.y.z (must be higher than the latest release, e.g. 1.2.18)"
+        required: true
+        default: "1.2.18"
+      publish:
+        description: "Publish a GitHub Release in this repo (users get the in-app update)"
+        type: boolean
+        default: false
+      changelog:
+        description: "Release notes shown on the GitHub release page (optional)"
+        required: false
+        default: ""
 
 permissions:
-  contents: write
+  contents: write # needed to create the release and tag in this repo
+
+concurrency:
+  group: opentube-build
+  cancel-in-progress: false
 
 jobs:
   build:
-    name: Build APKs
+    name: Build and release
     runs-on: ubuntu-latest
-
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ github.event.inputs.version }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
 
+      # versionName = the typed x.y.z (the in-app updater compares plain dotted numbers).
+      # versionCode = derived from it, so the same version always gets the same code and
+      # a higher version always gets a higher code: 1.2.18 -> 10218. No random jumps.
+      - name: Validate version and compute versionCode
+        run: |
+          if ! echo "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::Version must look like 1.2.18 (got: $VERSION)"; exit 1
+          fi
+          IFS=. read -r MAJ MIN PAT <<< "$VERSION"
+          if [ "$MIN" -ge 100 ] || [ "$PAT" -ge 100 ]; then
+            echo "::error::Minor and patch must be below 100"; exit 1
+          fi
+          CODE=$(( MAJ * 10000 + MIN * 100 + PAT ))
+          echo "VERSION_CODE=$CODE" >> "$GITHUB_ENV"
+          echo "Building $VERSION (versionCode $CODE)"
+
+      # Refuse a version that is not strictly higher than the latest release, so users
+      # can never be offered a downgrade or a repeat.
+      - name: Check the version is newer than the latest release
+        if: github.event.inputs.publish == 'true'
+        run: |
+          LATEST="$(gh release view --json tagName --jq .tagName 2>/dev/null || true)"
+          LATEST="${LATEST#v}"
+          echo "Latest published release: ${LATEST:-none}"
+          if [ -n "$LATEST" ]; then
+            HIGHEST="$(printf '%s\n%s\n' "$LATEST" "$VERSION" | sort -V | tail -n 1)"
+            if [ "$LATEST" = "$VERSION" ] || [ "$HIGHEST" != "$VERSION" ]; then
+              echo "::error::Version $VERSION is not higher than the latest release $LATEST"; exit 1
+            fi
+          fi
+
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
-          distribution: 'temurin'
-          java-version: '17'
+          distribution: temurin
+          java-version: "17"
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -32,6 +80,9 @@ jobs:
       - name: Make gradlew executable
         run: chmod +x ./gradlew
 
+      # Signing is unchanged from the old workflow: the optional secret keystore, otherwise
+      # keystore/keystore.properties from the repo. Do not change this, or the new APK
+      # will not install over existing installs ("package conflict").
       - name: Decode optional CI keystore
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -41,11 +92,16 @@ jobs:
             echo "ANDROID_KEYSTORE_FILE=$HOME/release.keystore" >> "$GITHUB_ENV"
             echo "Using ANDROID_KEYSTORE_BASE64 secret"
           else
-            echo "No ANDROID_KEYSTORE_BASE64 secret — Gradle will use keystore/keystore.properties"
+            echo "No ANDROID_KEYSTORE_BASE64 secret - Gradle will use keystore/keystore.properties"
           fi
 
-      - name: Build debug APK
-        run: ./gradlew assembleDebug --stacktrace
+      - name: Apply version to app/build.gradle.kts (build only, not committed)
+        run: |
+          F=app/build.gradle.kts
+          grep -Eq '^[[:space:]]*versionCode = [0-9]+' "$F" || { echo "::error::versionCode line not found in $F"; exit 1; }
+          grep -Eq '^[[:space:]]*versionName = "[^"]+"' "$F" || { echo "::error::versionName line not found in $F"; exit 1; }
+          sed -i -E "s/^([[:space:]]*)versionCode = [0-9]+/\1versionCode = $VERSION_CODE/; s/^([[:space:]]*)versionName = \"[^\"]+\"/\1versionName = \"$VERSION\"/" "$F"
+          grep -nE '^[[:space:]]*version(Code|Name) = ' "$F"
 
       - name: Build signed release APK
         env:
@@ -54,38 +110,59 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: ./gradlew assembleRelease --stacktrace
 
-      - name: Verify release APK is signed
+      - name: Verify the APK (signed, right version, right package)
         run: |
           APK="app/build/outputs/apk/release/app-release.apk"
           test -f "$APK"
-          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
-          "$APKSIGNER" verify --verbose --print-certs "$APK"
+          BT="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)"
+          "$BT/apksigner" verify --verbose --print-certs "$APK"
+          BADGE="$("$BT/aapt2" dump badging "$APK" | head -n 1)"
+          echo "$BADGE"
+          echo "$BADGE" | grep -q "name='com.opentubebyproadnan.app'" || { echo "::error::Unexpected package name"; exit 1; }
+          echo "$BADGE" | grep -q "versionName='$VERSION'" || { echo "::error::APK versionName is not $VERSION"; exit 1; }
+          echo "$BADGE" | grep -q "versionCode='$VERSION_CODE'" || { echo "::error::APK versionCode is not $VERSION_CODE"; exit 1; }
+          NEW_SHA="$("$BT/apksigner" verify --print-certs "$APK" | grep -m1 'SHA-256 digest' | awk '{print $NF}')"
+          echo "NEW_CERT_SHA256=$NEW_SHA" >> "$GITHUB_ENV"
+          # The updater downloads exactly this file name from the release.
+          cp "$APK" "OpenTube-$VERSION.apk"
 
-      - name: Upload debug APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: OpenTube-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: error
-
-      - name: Upload release APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: OpenTube-release-apk
-          path: app/build/outputs/apk/release/app-release.apk
-          if-no-files-found: error
-
-      - name: Stage release asset
-        if: startsWith(github.ref, 'refs/tags/v')
+      # Package-conflict guard: the new APK must be signed with the same key as the
+      # APK already published. If not, Android refuses to install it over existing apps.
+      - name: Check the signing key matches the last release
+        if: github.event.inputs.publish == 'true'
         run: |
-          TAG="${GITHUB_REF_NAME#v}"
-          cp app/build/outputs/apk/release/app-release.apk "OpenTube-${TAG}.apk"
+          mkdir -p prev
+          if gh release download --pattern '*.apk' --dir prev 2>/dev/null && ls prev/*.apk > /dev/null 2>&1; then
+            BT="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)"
+            OLD_SHA="$("$BT/apksigner" verify --print-certs "$(ls prev/*.apk | head -n 1)" | grep -m1 'SHA-256 digest' | awk '{print $NF}')"
+            echo "Last release signer: $OLD_SHA"
+            echo "New build signer:    $NEW_CERT_SHA256"
+            if [ "$OLD_SHA" != "$NEW_CERT_SHA256" ]; then
+              echo "::error::The new APK is signed with a different key than the last release. Users could not update (package conflict). Fix the keystore secrets first."; exit 1
+            fi
+          else
+            echo "No previous release APK found; skipping the signing check."
+          fi
 
-      - name: Create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenTube-${{ env.VERSION }}
+          path: OpenTube-${{ env.VERSION }}.apk
+          if-no-files-found: error
+
+      # Tag v<version> is created on the exact commit that was just built.
+      - name: Create GitHub Release (this repo)
+        if: github.event.inputs.publish == 'true'
         uses: softprops/action-gh-release@v2
         with:
-          generate_release_notes: true
-          files: OpenTube-*.apk
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          tag_name: v${{ env.VERSION }}
+          target_commitish: ${{ github.sha }}
+          name: OpenTube v${{ env.VERSION }}
+          body: ${{ github.event.inputs.changelog }}
+          generate_release_notes: ${{ github.event.inputs.changelog == '' }}
+          files: OpenTube-${{ env.VERSION }}.apk
+          draft: false
+          prerelease: false
+          make_latest: "true"
+          
