@@ -5,9 +5,9 @@ import android.content.Context
 import com.sparktube.app.R
 import com.sparktube.app.ui.update.UpdatePrompt
 import com.sparktube.app.update.UpdateDownloadService
+import com.sparktube.app.BuildConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 
@@ -26,42 +26,54 @@ object UpdateChecker {
     )
 
     private const val LATEST_URL =
-        "https://api.github.com/repos/adnanXmacro/Project-Xpark/releases/latest"
+        "https://github.com/adnanXmacro/Project-Xpark/releases/latest"
 
     /** Once per process: the silent on-open check must not nag repeatedly. */
     @Volatile
     var silentCheckDone = false
 
+    /**
+     * Resolves the latest published release WITHOUT the GitHub REST API
+     * (api.github.com is rate-limited to 60 req/hr per IP and shared carrier
+     * NATs exhaust it fast). Instead we hit the HTML `/releases/latest` page,
+     * which 302-redirects to `/releases/tag/<tag>`, and build the release's
+     * asset URL from that tag. The actual APK download always goes through the
+     * CDN permalink (`/releases/download/<tag>/<file>`), which is not subject
+     * to the API rate limit.
+     */
     suspend fun fetchLatest(): Release? = withContext(Dispatchers.IO) {
         try {
             val conn = URL(LATEST_URL).openConnection() as HttpURLConnection
             conn.connectTimeout = 10_000
             conn.readTimeout = 10_000
-            conn.setRequestProperty("Accept", "application/vnd.github+json")
-            conn.instanceFollowRedirects = true
-            if (conn.responseCode != 200) {
-                conn.disconnect()
+            conn.setRequestProperty("User-Agent", "OpenTube/${BuildConfig.VERSION_NAME}")
+            // Follow redirects manually so we can read the Location header
+            // (points at /releases/tag/<tag>) without downloading the HTML page.
+            conn.instanceFollowRedirects = false
+            conn.connect()
+            val code = conn.responseCode
+            conn.disconnect()
+            if (code != 200 && code != 301 && code != 302 && code != 303 && code != 307 && code != 308) {
                 return@withContext null
             }
-            val text = conn.inputStream.bufferedReader().use { it.readText() }
-            conn.disconnect()
-            val json = JSONObject(text)
-            val tag = json.optString("tag_name", "").ifBlank { return@withContext null }
-            val apk = json.optJSONArray("assets")?.let { assets ->
-                (0 until assets.length())
-                    .map { assets.getJSONObject(it) }
-                    .firstOrNull { it.optString("name").endsWith(".apk") }
-                    ?.optString("browser_download_url")
-            }
+            val location = conn.getHeaderField("Location") ?: return@withContext null
+            val finalUrl = if (location.startsWith("http")) location else "https://github.com$location"
+            // finalUrl looks like ".../releases/tag/v1.2.17"
+            val tag = finalUrl
+                .substringAfterLast("/tag/")
+                .takeWhile { it != '/' && it != '?' && it != '#' }
+                .removePrefix("v")
+                .removePrefix("V")
+                .ifBlank { return@withContext null }
+            val fullTag = "v$tag"
+            val apkUrl =
+                "https://github.com/adnanXmacro/Project-Xpark/releases/download/$fullTag/OpenTube-$tag.apk"
             Release(
-                tag = tag,
-                name = json.optString("name").ifBlank { tag },
-                body = json.optString("body"),
-                apkUrl = apk,
-                htmlUrl = json.optString(
-                    "html_url",
-                    "https://github.com/adnanXmacro/Project-Xpark/releases"
-                )
+                tag = fullTag,
+                name = fullTag,
+                body = "",
+                apkUrl = apkUrl,
+                htmlUrl = "https://github.com/adnanXmacro/Project-Xpark/releases/tag/$fullTag"
             )
         } catch (e: Exception) {
             null
