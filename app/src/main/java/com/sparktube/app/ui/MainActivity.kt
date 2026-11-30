@@ -156,9 +156,9 @@ class MainActivity : AppCompatActivity() {
     private fun silentlyCheckForUpdate() {
         if (BuildConfig.DEBUG) return
         if (UpdateChecker.silentCheckDone) return
-        UpdateChecker.silentCheckDone = true
         lifecycleScope.launch {
             val release = UpdateChecker.fetchLatest() ?: return@launch
+            UpdateChecker.silentCheckDone = true
             if (UpdateChecker.isNewer(BuildConfig.VERSION_NAME, release.tag)) {
                 com.sparktube.app.ui.update.UpdatePrompt.show(this@MainActivity, release) {
                     UpdateChecker.startDownload(this@MainActivity, release)

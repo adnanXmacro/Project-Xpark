@@ -247,7 +247,14 @@ class MenuFragment : Fragment() {
                     showUpdateDialog(release, manual)
                 }
                 manual -> {
-                    Toast.makeText(ctx, R.string.up_to_date, Toast.LENGTH_SHORT).show()
+                    if (release == null) {
+                        // fetchLatest() returned null: network error or GitHub API
+                        // rate limit. Do not claim "up to date" when we never got
+                        // a valid latest-release response.
+                        Toast.makeText(ctx, R.string.update_check_failed, Toast.LENGTH_SHORT).show()
+                    } else {
+                        Toast.makeText(ctx, R.string.up_to_date, Toast.LENGTH_SHORT).show()
+                    }
                 }
                 else -> Unit
             }
