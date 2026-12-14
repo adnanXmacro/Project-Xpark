@@ -9,6 +9,6 @@ Already installed? The app tells you when a new version is out.
 ## Source and license
 
 OpenTube is based on SparkTube and uses NewPipeExtractor, licensed under GPLv3.
-Each release includes a `source.zip` with the source code of that version.
+The source code of each version is linked in its release notes.
 
 Not affiliated with YouTube or Google.
